@@ -1,0 +1,5 @@
+.env
+.venv/
+ml_engine/data/*.csv
+.DS_Store
+__pycache__/
