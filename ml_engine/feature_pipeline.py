@@ -21,7 +21,8 @@ FEATURE_COLUMNS: tuple[str, ...] = (
     "dist_ema_7",
     "dist_ema_20",
     "dist_ema_50",
-    "atr_14",
+    "atr_pct_14",
+    "rsi_14_norm",
     "volume_z",
     "fear_greed_norm",
     "sentiment_score_asof",
@@ -114,6 +115,8 @@ def build_feature_rows(
     closes: list[float] = []
     volumes: list[float] = []
     true_ranges: list[float] = []
+    gains: list[float] = []
+    losses: list[float] = []
     ema_7: float | None = None
     ema_20: float | None = None
     ema_50: float | None = None
@@ -126,6 +129,9 @@ def build_feature_rows(
     for i, (ts, _o, high, low, close, volume) in enumerate(candles):
         prev_close = closes[-1] if closes else close
         tr = max(high - low, abs(high - prev_close), abs(low - prev_close))
+        delta = close - prev_close
+        gains.append(max(delta, 0.0))
+        losses.append(max(-delta, 0.0))
         closes.append(close)
         volumes.append(volume)
         true_ranges.append(tr)
@@ -152,6 +158,11 @@ def build_feature_rows(
         dist_50 = (close / ema_50 - 1.0) if ema_50 > 0 else 0.0
 
         atr_14 = sum(true_ranges[i - 13 : i + 1]) / 14.0
+        atr_pct_14 = (atr_14 / close) if close > 0 else 0.0
+        avg_gain = sum(gains[i - 13 : i + 1]) / 14.0
+        avg_loss = sum(losses[i - 13 : i + 1]) / 14.0
+        rsi_14 = 100.0 - (100.0 / (1.0 + avg_gain / (avg_loss + 1e-9)))
+        rsi_14_norm = (rsi_14 - 50.0) / 50.0
 
         vol_win = volumes[i - 49 : i + 1]
         vol_mean = sum(vol_win) / len(vol_win)
@@ -175,7 +186,8 @@ def build_feature_rows(
             dist_7,
             dist_20,
             dist_50,
-            atr_14,
+            atr_pct_14,
+            rsi_14_norm,
             vol_z,
             fng_norm,
             sent_score,
