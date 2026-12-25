@@ -30,6 +30,11 @@ CREATE TABLE IF NOT EXISTS news_raw (
     processed     BOOLEAN NOT NULL DEFAULT FALSE
 );
 
+-- Sentiment worker claim/retry bookkeeping (idempotent for existing DBs)
+ALTER TABLE news_raw ADD COLUMN IF NOT EXISTS attempts   INT NOT NULL DEFAULT 0;
+ALTER TABLE news_raw ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ;
+ALTER TABLE news_raw ADD COLUMN IF NOT EXISTS last_error TEXT;
+
 CREATE INDEX IF NOT EXISTS idx_news_raw_unprocessed
     ON news_raw (processed, published_at DESC)
     WHERE processed = FALSE;

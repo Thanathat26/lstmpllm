@@ -19,7 +19,8 @@ if not hasattr(enum, "StrEnum"):
 
 from shared.config import Settings
 from shared.db import beat_heartbeat, connect_postgres, connect_redis
-from shared.redis_keys import new_candle_channel, spread_key
+from shared.redis_keys import candle_stream_key, spread_key
+from shared.streams import publish_event
 
 logger = logging.getLogger(__name__)
 
@@ -152,28 +153,30 @@ class PriceCollector:
 
         published_new_candle = False
         if len(candles) >= 2:
-            closed_candle = candles[-2]
-            closed_ts_ms = int(closed_candle[0])
-            closed_close = float(closed_candle[4])
-
+            # All candles except the last (still-forming) candle are closed
+            closed_candles = candles[:-1]
             if self.last_closed_ts_ms is None:
-                self.last_closed_ts_ms = closed_ts_ms
-            elif closed_ts_ms > self.last_closed_ts_ms:
+                to_publish = [closed_candles[-1]]
+            else:
+                to_publish = [c for c in closed_candles if int(c[0]) > self.last_closed_ts_ms]
+
+            stream = candle_stream_key(symbol, timeframe)
+            for closed_candle in to_publish:
+                closed_ts_ms = int(closed_candle[0])
+                closed_close = float(closed_candle[4])
                 self.last_closed_ts_ms = closed_ts_ms
                 closed_dt = datetime.fromtimestamp(closed_ts_ms / 1000.0, tz=timezone.utc)
-                payload = json.dumps(
-                    {
-                        "symbol": symbol,
-                        "timeframe": timeframe,
-                        "ts": closed_dt.isoformat(),
-                        "close": closed_close,
-                    }
-                )
-                channel = new_candle_channel(symbol, timeframe)
-                self.redis_client.publish(channel, payload)
+                payload = {
+                    "symbol": symbol,
+                    "timeframe": timeframe,
+                    "ts": closed_dt.isoformat(),
+                    "close": closed_close,
+                }
+                publish_event(self.redis_client, stream, payload)
                 published_new_candle = True
                 logger.info(
-                    "Published newly closed candle %s %s ts=%s close=%s",
+                    "Published closed candle to %s: %s %s ts=%s close=%s",
+                    stream,
                     symbol,
                     timeframe,
                     closed_dt.isoformat(),

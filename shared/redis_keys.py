@@ -20,10 +20,14 @@ KEY_SEEN_NEWS_HASH = "news:seen:{content_hash}"
 # Watchdog heartbeats (TTL-based)
 KEY_HEARTBEAT = "heartbeat:{service}"
 
-# Pub/Sub channels
+# Pub/Sub channels (legacy) & Redis Streams (durable with ack/replay)
 CHANNEL_NEW_CANDLE = "ch:candle:{symbol}:{timeframe}"
 CHANNEL_NEW_SIGNAL = "ch:signal:{symbol}"
 CHANNEL_NEWS_ALERT = "ch:news:high_impact"
+
+STREAM_NEW_CANDLE = "stream:candle:{symbol}:{timeframe}"
+STREAM_NEW_SIGNAL = "stream:signal:{symbol}"
+STREAM_NEWS_ALERT = "stream:news:high_impact"
 
 
 def heartbeat_key(service: str) -> str:
@@ -48,3 +52,12 @@ def new_candle_channel(symbol: str, timeframe: str) -> str:
 
 def new_signal_channel(symbol: str) -> str:
     return CHANNEL_NEW_SIGNAL.format(symbol=symbol)
+
+
+def candle_stream_key(symbol: str, timeframe: str) -> str:
+    return STREAM_NEW_CANDLE.format(symbol=symbol, timeframe=timeframe)
+
+
+def signal_stream_key(symbol: str) -> str:
+    return STREAM_NEW_SIGNAL.format(symbol=symbol)
+

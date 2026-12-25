@@ -42,13 +42,28 @@ MAX_SUMMARY_LEN = 280
 MAX_BODY_CHARS_IN_PROMPT = 900
 HIGH_IMPACT_MIN_CONFIDENCE = 0.7
 
-SELECT_UNPROCESSED_NEWS_SQL = (
-    "SELECT id, title, body, source, published_at "
-    "FROM news_raw "
-    "WHERE processed = FALSE "
-    "ORDER BY published_at ASC "
-    "LIMIT %s "
-    "FOR UPDATE SKIP LOCKED"
+MAX_NEWS_ATTEMPTS = 5
+CLAIM_TIMEOUT_MINUTES = 10
+
+# Short transaction: claim rows (attempts+1, claimed_at) and commit BEFORE calling the LLM,
+# so row locks are never held during slow API calls. Poison rows stop after MAX_NEWS_ATTEMPTS.
+CLAIM_UNPROCESSED_NEWS_SQL = (
+    "UPDATE news_raw n SET attempts = n.attempts + 1, claimed_at = NOW() "
+    "FROM ("
+    "  SELECT id FROM news_raw "
+    "  WHERE processed = FALSE "
+    f"    AND attempts < {MAX_NEWS_ATTEMPTS} "
+    f"    AND (claimed_at IS NULL OR claimed_at < NOW() - INTERVAL '{CLAIM_TIMEOUT_MINUTES} minutes') "
+    "  ORDER BY published_at ASC "
+    "  LIMIT %s "
+    "  FOR UPDATE SKIP LOCKED"
+    ") c "
+    "WHERE n.id = c.id "
+    "RETURNING n.id, n.title, n.body, n.source, n.published_at"
+)
+
+RELEASE_FAILED_NEWS_SQL = (
+    "UPDATE news_raw SET claimed_at = NULL, last_error = %s WHERE id = ANY(%s)"
 )
 
 INSERT_NEWS_SENTIMENT_SQL = (
@@ -60,7 +75,10 @@ INSERT_NEWS_SENTIMENT_SQL = (
     "ON CONFLICT (news_id) DO NOTHING"
 )
 
-MARK_NEWS_PROCESSED_SQL = "UPDATE news_raw SET processed = TRUE WHERE id = ANY(%s)"
+MARK_NEWS_PROCESSED_SQL = (
+    "UPDATE news_raw SET processed = TRUE, claimed_at = NULL, last_error = NULL "
+    "WHERE id = ANY(%s)"
+)
 
 _SENTIMENT_ITEM_PROPERTIES: dict[str, Any] = {
     "sentiment_score": {
@@ -598,8 +616,11 @@ def _emit_high_impact_alert(
     settings: Settings,
     now_utc: datetime,
 ) -> None:
-    ttl_sec = int(settings.high_impact_pause_minutes) * 60
     pub_utc = _ensure_utc_datetime(item.published_at)
+    window_sec = int(settings.high_impact_pause_minutes) * 60
+    age_sec = int((now_utc - pub_utc).total_seconds()) if pub_utc else 0
+    # Pause window is anchored to publish time, not detection time.
+    ttl_sec = max(60, window_sec - max(0, age_sec))
     payload = json.dumps(
         {
             "news_id": item.id,
@@ -643,21 +664,40 @@ def process_pending_batch(
     results: list[SentimentResult] = []
     ref_now = _ensure_utc_datetime(now_utc) or datetime.now(timezone.utc)
 
+    # 1) Claim (short tx)
     try:
         with conn.cursor() as cur:
-            cur.execute(SELECT_UNPROCESSED_NEWS_SQL, (effective_batch_size,))
+            cur.execute(CLAIM_UNPROCESSED_NEWS_SQL, (effective_batch_size,))
             rows = cur.fetchall()
-            if not rows:
-                conn.commit()
-                return 0
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    if not rows:
+        return 0
 
-            items = [_row_to_news_item(row) for row in rows]
-            results = extractor.extract_batch(items)
-            if len(results) != len(items):
-                raise SentimentValidationError(
-                    f"Extractor returned {len(results)} results for {len(items)} items"
-                )
+    items = [_row_to_news_item(row) for row in rows]
+    claimed_ids = [item.id for item in items]
 
+    # 2) LLM call outside any transaction
+    try:
+        results = extractor.extract_batch(items)
+        if len(results) != len(items):
+            raise SentimentValidationError(
+                f"Extractor returned {len(results)} results for {len(items)} items"
+            )
+    except Exception as exc:
+        try:
+            with conn.cursor() as cur:
+                cur.execute(RELEASE_FAILED_NEWS_SQL, (str(exc)[:500], claimed_ids))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+        raise
+
+    # 3) Persist results (short tx)
+    try:
+        with conn.cursor() as cur:
             for item, res in zip(items, results):
                 pub_at = _ensure_utc_datetime(item.published_at) or ref_now
                 raw_json = json.dumps(res.to_dict())
@@ -693,7 +733,15 @@ def process_pending_batch(
                 high_impact_pause_minutes=settings.high_impact_pause_minutes,
                 now_utc=ref_now,
             ):
-                _emit_high_impact_alert(redis_client, item, res, settings, ref_now)
+                try:
+                    _emit_high_impact_alert(redis_client, item, res, settings, ref_now)
+                except Exception:
+                    logger.critical(
+                        "FAILED to set HIGH IMPACT pause in Redis (news_id=%d): %s",
+                        item.id,
+                        item.title,
+                        exc_info=True,
+                    )
 
     return len(items)
 
@@ -780,6 +828,12 @@ def run_live_worker(
             if once:
                 raise
             logger.exception("Error processing live sentiment batch; retrying next poll")
+            if getattr(conn, "closed", False):
+                try:
+                    conn = connect_postgres(settings)
+                    logger.info("Reconnected to PostgreSQL")
+                except Exception:
+                    logger.exception("PostgreSQL reconnect failed")
 
         if once or should_stop():
             break
