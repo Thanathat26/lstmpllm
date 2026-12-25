@@ -4,8 +4,17 @@ from __future__ import annotations
 
 import unittest
 
-from execution.risk_engine import calculate_position_size, compute_sl_tp, is_spread_acceptable
-from execution.state_machine import can_execute_live_order, read_execution_gate
+from execution.risk_engine import (
+    calculate_position_size,
+    compute_sl_tp,
+    effective_risk_pct,
+    is_spread_acceptable,
+)
+from execution.state_machine import (
+    can_execute_live_order,
+    evaluate_circuit_breaker,
+    read_execution_gate,
+)
 from ops.retrain_job import should_promote_challenger
 from shared.redis_keys import BotState
 
@@ -53,6 +62,21 @@ class PipelineSafetyTests(unittest.TestCase):
         self.assertTrue(should_promote_challenger({"macro_f1": 0.52}, None))
         self.assertFalse(should_promote_challenger({"macro_f1": 0.525}, {"macro_f1": 0.52}))
         self.assertTrue(should_promote_challenger({"macro_f1": 0.54}, {"macro_f1": 0.52}))
+
+    def test_circuit_breaker_and_anti_martingale_step_down(self) -> None:
+        state, _ = evaluate_circuit_breaker(daily_drawdown_pct=1.0, weekly_drawdown_pct=2.0, consecutive_losses=0)
+        self.assertEqual(state, BotState.NORMAL)
+        state, _ = evaluate_circuit_breaker(daily_drawdown_pct=3.5, weekly_drawdown_pct=3.5, consecutive_losses=1)
+        self.assertEqual(state, BotState.COOLDOWN)
+        state, _ = evaluate_circuit_breaker(daily_drawdown_pct=1.0, weekly_drawdown_pct=7.5, consecutive_losses=0)
+        self.assertEqual(state, BotState.SHADOW_MODE)
+        state, _ = evaluate_circuit_breaker(daily_drawdown_pct=1.0, weekly_drawdown_pct=2.0, consecutive_losses=3)
+        self.assertEqual(state, BotState.COOLDOWN)
+
+        self.assertEqual(effective_risk_pct(1.0, 0), 1.0)
+        self.assertEqual(effective_risk_pct(1.0, 1), 0.5)
+        self.assertEqual(effective_risk_pct(1.0, 2), 0.25)
+        self.assertEqual(effective_risk_pct(1.0, 3), 0.0)
 
 
 if __name__ == "__main__":

@@ -55,6 +55,22 @@ def compute_sl_tp(
     raise ValueError(f"Unsupported side: {side}")
 
 
+def effective_risk_pct(
+    base_risk_pct: float,
+    consecutive_losses: int,
+    *,
+    max_consecutive_losses: int = 3,
+    min_risk_pct: float = 0.1,
+) -> float:
+    """Anti-Martingale risk step-down: halve risk after each consecutive loss, 0 at cap."""
+    if base_risk_pct <= 0 or consecutive_losses >= max_consecutive_losses:
+        return 0.0
+    if consecutive_losses <= 0:
+        return base_risk_pct
+    scaled = base_risk_pct * (0.5 ** consecutive_losses)
+    return max(min_risk_pct, round(scaled, 4))
+
+
 def is_spread_acceptable(spread_bps: float | None, max_spread_bps: float = 15.0) -> bool:
     """Return True only when spread is known, non-negative, and within max_spread_bps."""
     if spread_bps is None or not math.isfinite(spread_bps):
